@@ -1,0 +1,193 @@
+# ============================================================
+# Reusable: QA Approve/Reject
+# ============================================================
+# Handles "qa-approved" and "qa-changes" labels on PRs.
+#   qa-approved → auto-merge + close issues + notify
+#   qa-changes  → comment + notify Claude will re-fix
+# ============================================================
+
+name: QA Approve/Reject
+
+on:
+  workflow_call:
+    secrets:
+      TELEGRAM_QA_BOT_TOKEN:
+        required: true
+      TELEGRAM_QA_CHAT_ID:
+        required: true
+
+jobs:
+  approved:
+    if: github.event.label.name == 'qa-approved'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Close linked issues
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const issueMatches = pr.body?.match(/#(\d+)/g) || [];
+
+            for (const match of issueMatches) {
+              const num = parseInt(match.replace('#', ''));
+              try {
+                const issue = await github.rest.issues.get({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: num,
+                });
+                if (!issue.data.pull_request) {
+                  await github.rest.issues.update({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    issue_number: num,
+                    state: 'closed',
+                    state_reason: 'completed',
+                  });
+
+                  for (const label of ['qa-review', 'claude-working']) {
+                    try {
+                      await github.rest.issues.removeLabel({
+                        owner: context.repo.owner,
+                        repo: context.repo.repo,
+                        issue_number: num,
+                        name: label,
+                      });
+                    } catch { /* ok */ }
+                  }
+                }
+              } catch { /* skip */ }
+            }
+
+      - name: Merge PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              body: 'QA approved. Ready to merge.',
+            });
+
+            try {
+              await github.rest.pulls.merge({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: context.payload.pull_request.number,
+                merge_method: 'squash',
+              });
+            } catch (e) {
+              core.info(`Auto-merge not available: ${e.message}`);
+            }
+
+      - name: Notify Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_QA_BOT_TOKEN }}
+          TELEGRAM_QA_CHAT_ID: ${{ secrets.TELEGRAM_QA_CHAT_ID }}
+        run: |
+          PR_NUMBER="${{ github.event.pull_request.number }}"
+          PR_TITLE="${{ github.event.pull_request.title }}"
+          REPO_NAME="${{ github.event.repository.name }}"
+
+          MESSAGE="<b>Merged</b>
+
+          <b>Repo:</b> ${REPO_NAME}
+          PR #${PR_NUMBER}: ${PR_TITLE}
+
+          Issues closed. Changes deployed."
+
+          curl -s -X POST \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -H "Content-Type: application/json" \
+            -d "{
+              \"chat_id\": \"${TELEGRAM_QA_CHAT_ID}\",
+              \"text\": $(echo "$MESSAGE" | jq -Rs .),
+              \"parse_mode\": \"HTML\"
+            }"
+
+  rejected:
+    if: github.event.label.name == 'qa-changes'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Get rejection details
+        id: details
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const comments = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              per_page: 5,
+              direction: 'desc',
+            });
+
+            const rejectionComment = comments.data.find(c =>
+              c.body?.toLowerCase().includes('reject') ||
+              c.body?.toLowerCase().includes('changes needed') ||
+              c.body?.toLowerCase().includes('qa:')
+            );
+
+            const reason = rejectionComment?.body || 'No reason provided. Check PR comments.';
+            core.setOutput('reason', reason);
+
+      - name: Comment on PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              body: [
+                '### QA Changes Requested',
+                '',
+                '${{ steps.details.outputs.reason }}',
+                '',
+                'Claude will review and push fixes to this PR.',
+              ].join('\n'),
+            });
+
+            try {
+              await github.rest.issues.removeLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.payload.pull_request.number,
+                name: 'qa-approved',
+              });
+            } catch { /* ok */ }
+
+      - name: Notify Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_QA_BOT_TOKEN }}
+          TELEGRAM_QA_CHAT_ID: ${{ secrets.TELEGRAM_QA_CHAT_ID }}
+        run: |
+          PR_NUMBER="${{ github.event.pull_request.number }}"
+          PR_TITLE="${{ github.event.pull_request.title }}"
+          REPO_NAME="${{ github.event.repository.name }}"
+
+          MESSAGE="<b>Changes Requested</b>
+
+          <b>Repo:</b> ${REPO_NAME}
+          PR #${PR_NUMBER}: ${PR_TITLE}
+
+          Claude is reviewing your feedback and will push fixes.
+          You will get a new notification when ready."
+
+          curl -s -X POST \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -H "Content-Type: application/json" \
+            -d "{
+              \"chat_id\": \"${TELEGRAM_QA_CHAT_ID}\",
+              \"text\": $(echo "$MESSAGE" | jq -Rs .),
+              \"parse_mode\": \"HTML\"
+            }"

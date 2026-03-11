@@ -1,0 +1,190 @@
+# ============================================================
+# Reusable: QA Telegram Notification
+# ============================================================
+# Sends Telegram message when build is ready for QA testing.
+# Also notifies on build failures.
+# ============================================================
+
+name: QA Telegram Notification
+
+on:
+  workflow_call:
+    secrets:
+      TELEGRAM_QA_BOT_TOKEN:
+        required: true
+      TELEGRAM_QA_CHAT_ID:
+        required: true
+
+jobs:
+  notify:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get PR details
+        id: pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prs = await github.rest.pulls.list({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              head: `${context.repo.owner}:${context.payload.workflow_run.head_branch}`,
+            });
+
+            if (prs.data.length === 0) {
+              core.info('No PR found for this workflow run');
+              return;
+            }
+
+            const pr = prs.data[0];
+            const labels = pr.labels.map(l => l.name);
+
+            let productType = 'web';
+            if (labels.includes('chrome-extension')) productType = 'chrome-extension';
+            if (labels.includes('mobile-android')) productType = 'mobile-android';
+            if (labels.includes('mobile-ios')) productType = 'mobile-ios';
+
+            const issueMatches = pr.body?.match(/#(\d+)/g) || [];
+            const issueNumbers = issueMatches.map(m => m.replace('#', ''));
+
+            const issueDetails = [];
+            for (const num of issueNumbers) {
+              try {
+                const issue = await github.rest.issues.get({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: parseInt(num),
+                });
+                issueDetails.push(`#${num}: ${issue.data.title}`);
+              } catch { /* skip */ }
+            }
+
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.payload.workflow_run.id}`;
+
+            core.setOutput('pr_number', pr.number.toString());
+            core.setOutput('pr_url', pr.html_url);
+            core.setOutput('pr_title', pr.title);
+            core.setOutput('product_type', productType);
+            core.setOutput('issue_list', issueDetails.join('\n'));
+            core.setOutput('run_url', runUrl);
+            core.setOutput('repo_name', context.repo.repo);
+            core.setOutput('has_pr', 'true');
+
+      - name: Send Telegram notification
+        if: steps.pr.outputs.has_pr == 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_QA_BOT_TOKEN }}
+          TELEGRAM_QA_CHAT_ID: ${{ secrets.TELEGRAM_QA_CHAT_ID }}
+        run: |
+          PRODUCT_TYPE="${{ steps.pr.outputs.product_type }}"
+          PR_NUMBER="${{ steps.pr.outputs.pr_number }}"
+          PR_URL="${{ steps.pr.outputs.pr_url }}"
+          PR_TITLE="${{ steps.pr.outputs.pr_title }}"
+          ISSUE_LIST="${{ steps.pr.outputs.issue_list }}"
+          RUN_URL="${{ steps.pr.outputs.run_url }}"
+          REPO_NAME="${{ steps.pr.outputs.repo_name }}"
+
+          case "$PRODUCT_TYPE" in
+            "web")
+              TEST_SECTION="<b>How to test:</b>
+          Vercel preview link is in the PR comments.
+          Open it in browser and test."
+              ;;
+            "chrome-extension")
+              TEST_SECTION="<b>How to test:</b>
+          1. <a href=\"${RUN_URL}\">Download .zip</a> (Artifacts section)
+          2. Unzip the file
+          3. Chrome → chrome://extensions → Developer mode
+          4. Load unpacked → select folder
+          5. Test the extension"
+              ;;
+            "mobile-android")
+              TEST_SECTION="<b>How to test:</b>
+          1. <a href=\"${RUN_URL}\">Download .apk</a> (Artifacts section)
+          2. Install on Android device
+          3. Test the app"
+              ;;
+            "mobile-ios")
+              TEST_SECTION="<b>How to test:</b>
+          1. Open TestFlight on your iPhone
+          2. Install latest build (~15 min after CI)
+          3. Test the app"
+              ;;
+          esac
+
+          MESSAGE="<b>QA Review Ready</b>
+
+          <b>Repo:</b> ${REPO_NAME}
+          <b>PR:</b> <a href=\"${PR_URL}\">#${PR_NUMBER} — ${PR_TITLE}</a>
+
+          <b>Issues fixed:</b>
+          ${ISSUE_LIST}
+
+          ${TEST_SECTION}
+
+          When done, go to the PR on GitHub — approve or request changes there."
+
+          curl -s -X POST \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -H "Content-Type: application/json" \
+            -d "{
+              \"chat_id\": \"${TELEGRAM_QA_CHAT_ID}\",
+              \"text\": $(echo "$MESSAGE" | jq -Rs .),
+              \"parse_mode\": \"HTML\",
+              \"disable_web_page_preview\": true
+            }"
+
+  notify-failure:
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get PR details
+        id: pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prs = await github.rest.pulls.list({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              head: `${context.repo.owner}:${context.payload.workflow_run.head_branch}`,
+            });
+
+            if (prs.data.length === 0) return;
+
+            const pr = prs.data[0];
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.payload.workflow_run.id}`;
+
+            core.setOutput('pr_number', pr.number.toString());
+            core.setOutput('pr_title', pr.title);
+            core.setOutput('run_url', runUrl);
+            core.setOutput('repo_name', context.repo.repo);
+            core.setOutput('has_pr', 'true');
+
+      - name: Send failure notification
+        if: steps.pr.outputs.has_pr == 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_QA_BOT_TOKEN }}
+          TELEGRAM_QA_CHAT_ID: ${{ secrets.TELEGRAM_QA_CHAT_ID }}
+        run: |
+          REPO_NAME="${{ steps.pr.outputs.repo_name }}"
+
+          MESSAGE="<b>Build Failed</b>
+
+          <b>Repo:</b> ${REPO_NAME}
+          <b>PR:</b> #${{ steps.pr.outputs.pr_number }} — ${{ steps.pr.outputs.pr_title }}
+
+          Build failed. Claude will retry or needs manual review.
+          <a href=\"${{ steps.pr.outputs.run_url }}\">View logs</a>"
+
+          curl -s -X POST \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -H "Content-Type: application/json" \
+            -d "{
+              \"chat_id\": \"${TELEGRAM_QA_CHAT_ID}\",
+              \"text\": $(echo "$MESSAGE" | jq -Rs .),
+              \"parse_mode\": \"HTML\"
+            }"

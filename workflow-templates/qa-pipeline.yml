@@ -1,0 +1,64 @@
+# ============================================================
+# QA Pipeline — Copy this file to any repo in Progress-One
+# ============================================================
+# Place at: .github/workflows/qa-pipeline.yml
+#
+# Required org secrets:
+#   ANTHROPIC_API_KEY     — Claude API key
+#   TELEGRAM_QA_BOT_TOKEN — QA Telegram bot token
+#   TELEGRAM_QA_CHAT_ID   — QA Telegram chat ID
+#
+# Optional org secrets (per product type):
+#   FIREBASE_APP_ID       — Android app distribution
+#   FIREBASE_TOKEN        — Firebase CI token
+#   APPLE_TEAM_ID         — iOS code signing
+#   APP_STORE_CONNECT_KEY — TestFlight upload
+# ============================================================
+
+name: QA Pipeline
+
+on:
+  issues:
+    types: [labeled]
+  pull_request:
+    types: [opened, synchronize, labeled]
+  workflow_run:
+    workflows: ["QA Pipeline"]
+    types: [completed]
+
+jobs:
+  # ---- Claude fixes issues labeled "claude-fix" ----
+  claude-fix:
+    if: github.event_name == 'issues' && github.event.label.name == 'claude-fix'
+    uses: Progress-One/.github/.github/workflows/claude-fix.yml@main
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+
+  # ---- Build artifacts for PRs labeled "qa-review" ----
+  build:
+    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'qa-review')
+    uses: Progress-One/.github/.github/workflows/qa-build-artifacts.yml@main
+    secrets: inherit
+
+  # ---- Notify Telegram when build completes ----
+  notify:
+    if: github.event_name == 'workflow_run'
+    uses: Progress-One/.github/.github/workflows/qa-notify-telegram.yml@main
+    secrets:
+      TELEGRAM_QA_BOT_TOKEN: ${{ secrets.TELEGRAM_QA_BOT_TOKEN }}
+      TELEGRAM_QA_CHAT_ID: ${{ secrets.TELEGRAM_QA_CHAT_ID }}
+
+  # ---- Handle QA approve/reject labels ----
+  approve:
+    if: github.event_name == 'pull_request' && github.event.label.name == 'qa-approved'
+    uses: Progress-One/.github/.github/workflows/qa-approve-reject.yml@main
+    secrets:
+      TELEGRAM_QA_BOT_TOKEN: ${{ secrets.TELEGRAM_QA_BOT_TOKEN }}
+      TELEGRAM_QA_CHAT_ID: ${{ secrets.TELEGRAM_QA_CHAT_ID }}
+
+  reject:
+    if: github.event_name == 'pull_request' && github.event.label.name == 'qa-changes'
+    uses: Progress-One/.github/.github/workflows/qa-approve-reject.yml@main
+    secrets:
+      TELEGRAM_QA_BOT_TOKEN: ${{ secrets.TELEGRAM_QA_BOT_TOKEN }}
+      TELEGRAM_QA_CHAT_ID: ${{ secrets.TELEGRAM_QA_CHAT_ID }}

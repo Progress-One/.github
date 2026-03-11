@@ -1,0 +1,195 @@
+# ============================================================
+# Reusable: Claude Fix
+# ============================================================
+# Called by project repos when issues get "claude-fix" label.
+# Claude reads issues, fixes code, creates a PR.
+# ============================================================
+
+name: Claude Fix
+
+on:
+  workflow_call:
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: true
+
+jobs:
+  claude-fix:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Collect issues to fix
+        id: collect
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              labels: 'claude-fix',
+              state: 'open',
+            });
+
+            const issueList = issues.data
+              .filter(i => !i.pull_request)
+              .map(i => ({
+                number: i.number,
+                title: i.title,
+                body: i.body || '',
+                labels: i.labels.map(l => typeof l === 'string' ? l : l.name),
+              }));
+
+            core.setOutput('issues', JSON.stringify(issueList));
+            core.setOutput('issue_numbers', issueList.map(i => `#${i.number}`).join(', '));
+            core.setOutput('count', issueList.length.toString());
+
+            const productLabels = ['web', 'chrome-extension', 'mobile-android', 'mobile-ios'];
+            const productType = issueList
+              .flatMap(i => i.labels)
+              .find(l => productLabels.includes(l)) || 'web';
+            core.setOutput('product_type', productType);
+
+      - name: Mark issues as in-progress
+        if: steps.collect.outputs.count != '0'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issues = JSON.parse('${{ steps.collect.outputs.issues }}');
+            for (const issue of issues) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                labels: ['claude-working'],
+              });
+              try {
+                await github.rest.issues.removeLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  name: 'claude-fix',
+                });
+              } catch { /* label may not exist */ }
+            }
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build prompt for Claude
+        id: prompt
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issues = JSON.parse('${{ steps.collect.outputs.issues }}');
+            const prompt = issues.map(i =>
+              `## Issue #${i.number}: ${i.title}\n\n${i.body}`
+            ).join('\n\n---\n\n');
+
+            const fullPrompt = [
+              'Fix the following GitHub issues. For each issue:',
+              '1. Read and understand the problem',
+              '2. Find the relevant code',
+              '3. Implement the fix',
+              '4. Verify the fix compiles (npm run build)',
+              '',
+              'After fixing all issues, create a single PR that references all fixed issues.',
+              '',
+              prompt,
+            ].join('\n');
+
+            core.setOutput('prompt', fullPrompt);
+
+      - name: Run Claude Code
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: ${{ steps.prompt.outputs.prompt }}
+          allowed_tools: "Edit,Write,Read,Glob,Grep,Bash"
+
+      - name: Create PR with fixes
+        if: success()
+        id: pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issues = JSON.parse('${{ steps.collect.outputs.issues }}');
+            const issueRefs = issues.map(i => `- Fixes #${i.number}: ${i.title}`).join('\n');
+            const branchName = `claude/fix-${Date.now()}`;
+
+            const { execSync } = require('child_process');
+            const status = execSync('git status --porcelain').toString().trim();
+
+            if (!status) {
+              core.info('No changes made by Claude');
+              return;
+            }
+
+            execSync(`git checkout -b ${branchName}`);
+            execSync('git add -A');
+            execSync(`git commit -m "fix: resolve QA issues ${issues.map(i => '#' + i.number).join(', ')}"`);
+            execSync(`git push -u origin ${branchName}`);
+
+            const pr = await github.rest.pulls.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `fix: QA issues ${issues.map(i => '#' + i.number).join(', ')}`,
+              body: [
+                '## QA Fixes',
+                '',
+                issueRefs,
+                '',
+                '## How to test',
+                'See Telegram notification for test instructions and links.',
+                '',
+                '> Auto-generated by Claude Code',
+              ].join('\n'),
+              head: branchName,
+              base: 'main',
+            });
+
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.data.number,
+              labels: ['qa-review'],
+            });
+
+            core.setOutput('pr_number', pr.data.number.toString());
+            core.setOutput('pr_url', pr.data.html_url);
+
+      - name: Update issue labels
+        if: success()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issues = JSON.parse('${{ steps.collect.outputs.issues }}');
+            for (const issue of issues) {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  name: 'claude-working',
+                });
+              } catch { /* ok */ }
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                labels: ['qa-review'],
+              });
+            }
